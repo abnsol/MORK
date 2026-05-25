@@ -1,0 +1,70 @@
+;; ---------------- DATA SETUP ----------------
+(list_data empty ())
+(list_data single (a))
+(list_data flat (a b c d))
+(list_data nested (a (b c) ((d)) e))
+
+;; ---------------- 1. LENGTH ----------------
+;; Edge cases covered: 0 length, deeply nested length ignores depth.
+;; Expected: empty=0, single=1, flat=4, nested=4
+(exec 1
+    (, (list_data $type $x))
+    (O  (pure 
+            (Test Length $type $len)
+            $len
+            (length (' $x))
+        )
+    )
+)
+
+;; ---------------- 2. CAR (First element) ----------------
+;; Edge cases covered: Should skip 'empty' completely because the Rust Err() causes the branch to fail.
+;; Expected: single=a, flat=a, nested=a
+(exec 2
+    (, (list_data $type $x))
+    (O  (pure 
+            (Test Car $type $head)
+            $head
+            (car (' $x))
+        )
+    )
+)
+
+;; ---------------- 3. CDR (Rest of the list) ----------------
+;; Edge cases covered: 'single' should evaluate to an empty list (), 'empty' should fail/skip.
+;; Expected: single=(), flat=(b c d), nested=((b c) ((d)) e) 
+(exec 3
+    (, (list_data $type $x))
+    (O  (pure 
+            (Test Cdr $type $tail)
+            $tail
+            (cdr (' $x))
+        )
+    )
+)
+
+;; ---------------- 4. CONS (Prepend element) ----------------
+;; Edge cases covered: Appending onto an empty list creates a single element list.
+;; Expected: empty=(NEW), single=(NEW a), flat=(NEW a b c d), nested=(NEW a (b c) ((d)) e)
+(exec 4
+    (, (list_data $type $x))
+    (O  (pure 
+            (Test Cons $type $new_list)
+            $new_list
+            (cons NEW (' $x))
+        )
+    )
+)
+
+;; ---------------- 5. DECONS (Split) ----------------
+;; Edge cases covered: Splits into a pair of (head, tail). 'single' pairs with empty (). 'empty' fails.
+;; Expected: single=(a ()), flat=(a (b c d)), nested=(a ((b c) ((d)) e))
+(exec 5
+    (, (list_data $type $x))
+    (O  (pure 
+            (Test Decons $type $split)
+            $split
+            (decons (' $x))
+        )
+    )
+)
