@@ -4,8 +4,9 @@ use std::ops::Div;
 use base64::Engine;
 use hex;
 use eval::{EvalScope, FuncType};
-use mork_expr::SourceItem;
+use mork_expr::{SourceItem, Expr};
 use eval_ffi::{ExprSink, ExprSource, EvalError, Tag};
+use crate::list_helpers::{exp_to_vec, vec_to_exp, expr_span};
 
 macro_rules! op {
     (num nary $name:ident($initial:expr, $t:ident: $tt:ty, $x:ident: $tx:ty) => $e:expr) => {
@@ -967,6 +968,102 @@ pub extern "C" fn tuple(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<()
     Ok(())
 }
 
+
+pub extern "C" fn length(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    println!("here we are!");
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+    println!("here we are!");
+    if expr.consume_head_check(b"length")? != 1 {
+        return Err(EvalError::from("takes one argument"));
+    }
+    println!("here we are!");
+    // let arg_bytes = unsafe { tuple_expr.span().as_ref().unwrap() };
+    // eprintln!("[pure::length] eval called with arg = {}", serialize(arg_bytes));
+    let tuple_expr = expr.consume::<Expr>()?;
+    println!("tuple expr: {:?}", tuple_expr);
+    let n = exp_to_vec(tuple_expr)?.len() as i64;
+    println!("length: {}", n);
+    let num_str = n.to_string();
+    sink.write(SourceItem::Symbol(num_str.as_bytes().into()))?;
+    Ok(())
+}
+
+pub extern "C" fn car(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+
+    if expr.consume_head_check(b"car")? != 1 {
+        return Err(EvalError::from("takes one argument"));
+    }
+    let tuple_expr = expr.consume::<Expr>()?;
+
+    let items = exp_to_vec(tuple_expr)?;
+    if items.is_empty() {
+        return Err(EvalError::from("car on empty tuple"));
+    }
+
+    sink.extend_from_slice(expr_span(items[0]))?;
+    Ok(())
+}
+
+pub extern "C" fn cdr(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+
+    if expr.consume_head_check(b"cdr")? != 1 {
+        return Err(EvalError::from("takes one argument"));
+    }
+    let tuple_expr = expr.consume::<Expr>()?;
+
+    let items = exp_to_vec(tuple_expr)?;
+    if items.is_empty() {
+        return Err(EvalError::from("cdr on empty tuple"));
+    }
+
+    vec_to_exp(sink, &items[1..])
+}
+
+pub extern "C" fn cons(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+
+    if expr.consume_head_check(b"cons")? != 2 {
+        return Err(EvalError::from("takes two arguments"));
+    }
+    let head = expr.consume::<Expr>()?;
+    let tail_tuple = expr.consume::<Expr>()?;
+
+    let tail_items = exp_to_vec(tail_tuple)?;
+
+    sink.write(SourceItem::Tag(Tag::Arity((tail_items.len() + 1) as u8)))?;
+    sink.extend_from_slice(expr_span(head))?;
+    for e in &tail_items {
+        sink.extend_from_slice(expr_span(*e))?;
+    }
+    Ok(())
+}
+
+pub extern "C" fn decons(expr: *mut ExprSource, sink: *mut ExprSink) -> Result<(), EvalError> {
+    let expr = unsafe { &mut *expr };
+    let sink = unsafe { &mut *sink };
+
+    if expr.consume_head_check(b"decons")? != 1 {
+        return Err(EvalError::from("takes one argument"));
+    }
+    let tuple_expr = expr.consume::<Expr>()?;
+
+    let items = exp_to_vec(tuple_expr)?;
+    if items.is_empty() {
+        return Err(EvalError::from("decons on empty tuple"));
+    }
+
+    sink.write(SourceItem::Tag(Tag::Arity(2)))?;
+    sink.extend_from_slice(expr_span(items[0]))?;
+    vec_to_exp(sink, &items[1..])?;
+    Ok(())
+}
+
 pub fn register(scope: &mut EvalScope) {
     scope.add_func("ifnz", ifnz, FuncType::Pure);
     scope.add_func("tuple", tuple, FuncType::Pure);
@@ -1400,4 +1497,11 @@ pub fn register(scope: &mut EvalScope) {
     scope.add_func("ge_u128", ge_u128, FuncType::Pure);
     scope.add_func("eq_u128", eq_u128, FuncType::Pure);
     scope.add_func("ne_u128", ne_u128, FuncType::Pure);
+
+    //list operations
+    scope.add_func("length", length, FuncType::Pure);
+    scope.add_func("car", car, FuncType::Pure);
+    scope.add_func("cdr", cdr, FuncType::Pure);
+    scope.add_func("cons", cons, FuncType::Pure);
+    scope.add_func("decons", decons, FuncType::Pure);
 }

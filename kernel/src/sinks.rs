@@ -1089,8 +1089,11 @@ impl Sink for PureSink {
         let mut changed = false;
         let mut buffer: Vec<u8> = Vec::with_capacity(1 << 32);
         crate::space::Space::query_multi_raw(unsafe { prz_ptr.cast_mut().as_mut().unwrap() }, &[ExprEnv::new(0, Expr{ ptr: v.as_ptr().cast_mut() })], |refs_bindings, loc| {
+            eprintln!("[PureSink::finalize] callback fired at path: {}", serialize(prz.path()));
+            eprintln!("[PureSink::finalize] child_mask: {:?}", prz.child_mask().iter().map(byte_item).collect::<Vec<_>>());
 
             for b in prz.child_mask().and(&ByteMask(crate::space::SIZES)).iter() {
+                eprintln!("[PureSink::finalize] SIZES loop entering for byte {:02x}", b);
                 let Tag::SymbolSize(size) = byte_item(b) else { unreachable!() };
                 prz.descend_to_byte(b);
                 debug_assert!(prz.path_exists());
@@ -1108,50 +1111,65 @@ impl Sink for PureSink {
                     if !prz.to_next_k_path(size as _) { break }
                 }
                 if !prz.ascend_byte() { unreachable!() }
+                eprintln!("[PureSink::finalize] SIZES loop completed");
             }
 
             for b in prz.child_mask().and(&ByteMask(crate::space::ARITIES)).iter() {
+                eprintln!("[PureSink::finalize] ARITIES loop entering for byte {:02x}", b);
                 todo!();
+                eprintln!("[PureSink::finalize] ARITIES loop completed");
             }
 
+            eprintln!("[PureSink::finalize] checking NewVar child...");
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
+                eprintln!("[PureSink::finalize] NewVar child FOUND, writing placeholder");
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
+                println!("[PureSink::finalize] NewVar placeholder written");
+            }else {
+                eprintln!("[PureSink::finalize] NewVar child NOT FOUND");
             }
+
+            eprintln!("[PureSink::finalize] checking VarRef child...");
             if prz.descend_first_byte() {
+                let byte_val = prz.path()[prz.path().len()-1];
+                eprintln!("[PureSink::finalize] first byte: {:02x} = {:?}", byte_val, byte_item(byte_val));
                 if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+                    eprintln!("[PureSink::finalize] VarRef({}) FOUND, will call scope.eval", k);
                     let clen = prz.path().len();
                     let mut rz = prz.fork_read_zipper();
                     'vals: while rz.to_next_val() {
                         let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen..]));
-
+                        eprintln!("[PureSink::finalize] full path p = {}", serialize(p));
+                        eprintln!("[PureSink::finalize] eval expr p[clen..] = {}", serialize(&p[clen..]));  
                         let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
                             Ok(res) => { res }
-                            Err(er) => { trace!(target: "pure", "err {}", er); continue 'vals }
+                            Err(er) => { eprintln!("[PureSink::finalize] eval ERROR: {}", er); continue 'vals }
                         };
 
-                        trace!(target: "sink", "result {:?}", serialize(&res[..]));
+                        eprintln!("[PureSink::finalize] eval result res = {}", serialize(&res[..]));
 
                         let varref = &prz.path()[..prz.path().len()-1];
                         let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
                         let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&res[..]));
+                        eprintln!("[PureSink::finalize] ref guard '{}' var {} with '{}'", serialize(varref), k, serialize(&res[..]));
                         let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: res.as_mut_ptr() }, &mut oz);
                         unsafe { buffer.set_len(oz.loc) }
-                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                        eprintln!("[PureSink::finalize] ref guard subs '{}'", serialize(&buffer[..oz.loc]));
                         wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
                         wz.set_val(());
                         changed |= true;
                         self.scope.return_alloc(res);
                     }
+                    eprintln!("[PureSink::finalize] scope.eval completed");
                 }
                 prz.ascend_byte();
+            }else{
+                eprintln!("[PureSink::finalize] no children at all");
             }
             true
         });
