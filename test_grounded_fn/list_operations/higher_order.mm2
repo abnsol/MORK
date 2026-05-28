@@ -1,0 +1,26 @@
+;; ---------------- DATA ----------------
+(map_data items (a b c))
+(map_data pairs ((x y) z (w)))
+(map_data single (only))
+
+;; ---------------- 1. MAP-ATOM with first ----------------
+(exec 1
+    (, (map_data $type $x))
+    (O  (pure 
+            (Test MapAtom $type $result)
+            $result
+            (map-atom first (' $x))
+        )
+    )
+)
+
+;; ---------------- 2. MAP-ATOM with car-atom ----------------
+(exec 2
+    (, (map_data $type $x))
+    (O  (pure 
+            (Test MapAtomCar $type $result)
+            $result
+            (map-atom car-atom (' $x))
+        )
+    )
+)

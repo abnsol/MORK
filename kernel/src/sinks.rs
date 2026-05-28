@@ -1146,7 +1146,7 @@ impl Sink for PureSink {
                         let p = rz.origin_path();
                         eprintln!("[PureSink::finalize] full path p = {}", serialize(p));
                         eprintln!("[PureSink::finalize] eval expr p[clen..] = {}", serialize(&p[clen..]));  
-                        let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
+                        let mut res = match self.scope.eval(ExprSource::new(p[clen..].as_ptr())) {
                             Ok(res) => { res }
                             Err(er) => { eprintln!("[PureSink::finalize] eval ERROR: {}", er); continue 'vals }
                         };

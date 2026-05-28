@@ -7,19 +7,15 @@ pub fn expr_span(e: Expr) -> &'static [u8] {
 }
 
 pub fn exp_to_vec(tuple_expr: Expr) -> Result<Vec<Expr>, EvalError> {
-    println!("exp_to_vec: tuple_expr = {:?}", tuple_expr);
     // 1. Read the raw byte directly from the expression's pointer
     let raw_byte = unsafe { *tuple_expr.ptr };
-    println!("exp_to_vec: raw_byte = {:?}", raw_byte);
     // 2. Decode the raw byte into an MM2 Tag enum to find out what kind of AST node this is
     let expression_tag = mork_expr::byte_item(raw_byte);
-    println!("exp_to_vec: expression_tag = {:?}", expression_tag);
 
     // 3. Check if the expression is a wrapper for a list of items
     match expression_tag {
         Tag::Arity(arity_size) => {
             // Initialize an environment to safely traverse this expression's bounds
-            println!("did it match");
             let mut parent_env = ExprEnv::new(0, tuple_expr);
             
             // Extract the child nodes into a collection of ExprEnvs.
@@ -35,12 +31,10 @@ pub fn exp_to_vec(tuple_expr: Expr) -> Result<Vec<Expr>, EvalError> {
                 let child_expr = child_env.subsexpr();
                 extracted_expressions.push(child_expr);
             }
-            println!("VECTOR {:?}", extracted_expressions);
             Ok(extracted_expressions)
         }
         _ => {
             // If the tag is something else (like a Symbol or a Variable), it cannot be unpacked into a list
-            eprintln!("[exp_to_vec] unexpected tag: {:?}, byte: {:02x}", mork_expr::byte_item(raw_byte), raw_byte);
             Err(EvalError::from("expects a tuple/expression argument"))
         }
     }
@@ -52,4 +46,18 @@ pub fn vec_to_exp(sink: &mut ExprSink, items: &[Expr]) -> Result<(), EvalError> 
         sink.extend_from_slice(expr_span(*e))?;
     }
     Ok(())
+}
+
+pub fn expr_symbol_content(e: Expr) -> Option<&'static [u8]> {
+    unsafe { e.symbol()?.as_ref() }
+}
+
+pub fn items_to_f64s(items: &[Expr]) -> Result<Vec<f64>, EvalError> {
+    items.iter().map(|e| {
+        let span = expr_span(*e);
+        let s = unsafe { std::str::from_utf8_unchecked(
+            span.get(1..).ok_or_else(|| EvalError::from("empty element"))?
+        )};
+        s.parse().map_err(|_| EvalError::from("element is not a number"))
+    }).collect()
 }
