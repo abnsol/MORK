@@ -29,6 +29,7 @@ use pathmap::PathMap;
 use eval::EvalScope;
 use eval_ffi::{ExprSink, ExprSource};
 use mork_expr::macros::SerializableExpr;
+use weighted_atom_sweep::{WeightedAtomSweep, OperationObserver};
 use crate::{expr, pure};
 use crate::space::ACT_PATH;
 
@@ -37,6 +38,7 @@ pub(crate) enum WriteResourceRequest {
     BTM(&'static [u8]),
     ACT(&'static str),
     Z3(&'static str),
+    WAS_MGR,
 }
 
 impl WriteResourceRequest {
@@ -64,6 +66,9 @@ impl WriteResourceRequest {
                     _ => { None }
                 }
             }
+            WriteResourceRequest::WAS_MGR => {
+                if let WriteResourceRequest::WAS_MGR = other { Some(WriteResourceRequest::WAS_MGR) } else { None }
+            }
         }
     }
 }
@@ -86,14 +91,18 @@ impl PartialOrd for WriteResourceRequest {
                     if s == o { Some(Ordering::Equal) } else { None }
                 } else { None }
             }
+            WriteResourceRequest::WAS_MGR => {
+                if let WriteResourceRequest::WAS_MGR = other { Some(Ordering::Equal) } else { None }
+            }
         }
     }
 }
 
 pub(crate) enum WriteResource<'w, 'a, 'k> {
-    BTM(&'w mut WriteZipperTracked<'a, 'k, ()>),
+    BTM(&'w mut WriteZipperTracked<'a, 'k, u64>),
     ACT(()),
-    Z3(&'w mut subprocess::Popen)
+    Z3(&'w mut subprocess::Popen),
+    WAS_MGR(&'w mut WeightedAtomSweep),
 }
 
 // trait JoinLattice  {
@@ -146,7 +155,7 @@ impl Sink for CompatSink {
         trace!(target: "sink", "+ (compat) at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
         trace!(target: "sink", "+ (compat) sinking '{}'", serialize(mpath));
         wz.move_to_path(mpath);
-        self.changed |= wz.set_val(()).is_none();
+        self.changed |= wz.set_val(1u64).is_none();
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
         trace!(target: "sink", "+ (compat) finalizing");
@@ -168,7 +177,7 @@ impl Sink for AddSink {
         trace!(target: "sink", "+ at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
         trace!(target: "sink", "+ sinking '{}'", serialize(mpath));
         wz.move_to_path(mpath);
-        self.changed |= wz.set_val(()).is_none();
+        self.changed |= wz.set_val(1u64).is_none();
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
         trace!(target: "sink", "+ finalizing");
@@ -258,7 +267,7 @@ impl Sink for USink {
                 trace!(target: "sink", "U unified expression '{}'", serialize(buf_slice));
                 let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
                 wz.move_to_path(&buf_slice[wz.root_prefix_path().len()..]);
-                wz.set_val(());
+                wz.set_val(1u64);
                 true
             }
         }
@@ -303,7 +312,7 @@ impl Sink for AUSink {
                 trace!(target: "sink", "AU anti-unified expression '{}'", serialize(&buf[..self.last]));
                 let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
                 wz.move_to_path(&buf[wz.root_prefix_path().len()..self.last]);
-                wz.set_val(());
+                wz.set_val(1u64);
                 true
             }
         }
@@ -334,7 +343,7 @@ impl Sink for ACTSink {
     }
 }
 
-pub struct RemoveSink { e: Expr, remove: PathMap<()> }
+pub struct RemoveSink { e: Expr, remove: PathMap<u64> }
 // perhaps more performant to graft, remove*, and graft back?
 impl Sink for RemoveSink {
     fn new(e: Expr) -> Self { RemoveSink { e, remove: PathMap::new() } }
@@ -349,7 +358,7 @@ impl Sink for RemoveSink {
         let mpath = &path[3+wz.root_prefix_path().len()..];
         trace!(target: "sink", "- at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
         trace!(target: "sink", "- sinking '{}'", serialize(mpath));
-        self.remove.insert(mpath, ());
+        self.remove.insert(mpath, 1u64);
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
@@ -371,7 +380,7 @@ impl Sink for RemoveSink {
     }
 }
 
-pub struct HeadTailSink<const head: bool> { e: Expr, extrema: PathMap<()>, skip: usize, count: usize, max: usize, extremum: Vec<u8> }
+pub struct HeadTailSink<const head: bool> { e: Expr, extrema: PathMap<u64>, skip: usize, count: usize, max: usize, extremum: Vec<u8> }
 impl <const head: bool> Sink for HeadTailSink<head> {
     fn new(e: Expr) -> Self {
         let mut ez = ExprZipper::new(e); ez.next(); ez.next();
@@ -395,7 +404,7 @@ impl <const head: bool> Sink for HeadTailSink<head> {
                 // doesn't displace any path
             } else {
                 trace!(target: "sink", "head/tail at max capacity replacing '{}' with '{}'", serialize(&self.extremum[..]), serialize(mpath));
-                assert!(self.extrema.insert(mpath, ()).is_none());
+                assert!(self.extrema.insert(mpath, 1u64).is_none());
                 self.extrema.remove(&self.extremum[..]);
                 let mut rz = self.extrema.read_zipper();
                 if head { rz.descend_last_path(); }
@@ -405,14 +414,14 @@ impl <const head: bool> Sink for HeadTailSink<head> {
             }
         } else {
             if &self.extremum[..] <= mpath {
-                if self.extrema.insert(mpath, ()).is_none() {
+                if self.extrema.insert(mpath, 1u64).is_none() {
                     trace!(target: "sink", "head/tail adding new top at '{}'", serialize(mpath));
                     self.extremum.clear();
                     self.extremum.extend_from_slice(mpath);
                     self.count += 1;
                 }
             } else {
-                if self.extrema.insert(mpath, ()).is_none() {
+                if self.extrema.insert(mpath, 1u64).is_none() {
                     trace!(target: "sink", "head/tail adding '{}'", serialize(mpath));
                     self.count += 1;
                 }
@@ -529,7 +538,7 @@ impl Sink for WASMSink {
                 let ospan = unsafe { Expr{ ptr: omem.as_ptr().cast_mut() }.span().as_ref().unwrap() };
                 trace!(target: "sink", "wasm output '{}'", serialize(ospan));
                 wz.move_to_path(ospan);
-                self.changed |= wz.set_val(()).is_none();
+                self.changed |= wz.set_val(1u64).is_none();
             }
             Err(e) => {
                 trace!(target: "sink", "wasm error {:?}", e);
@@ -590,7 +599,7 @@ impl Sink for CountSink {
                     let fixed = &prz.path()[..prz.path().len()-(1+cnt_str.len())];
                     trace!(target: "sink", "fixed guard {}", serialize(fixed));
                     wz.move_to_path(fixed);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true;
                 }
                 prz.ascend(descended + 1);
@@ -599,7 +608,7 @@ impl Sink for CountSink {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             } 
@@ -615,7 +624,7 @@ impl Sink for CountSink {
                     unsafe { buffer.set_len(oz.loc) }
                     trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                     wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true
                 }
                 prz.ascend_byte();
@@ -679,7 +688,7 @@ impl Sink for HashSink {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
                         wz.move_to_path(fixed);
-                        wz.set_val(());
+                        wz.set_val(1u64);
                         changed |= true;
                     }
 
@@ -692,7 +701,7 @@ impl Sink for HashSink {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             }
@@ -711,7 +720,7 @@ impl Sink for HashSink {
                     unsafe { buffer.set_len(oz.loc) }
                     trace!(target: "sink", "hash ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                     wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true
                 }
                 prz.ascend_byte();
@@ -782,7 +791,7 @@ impl Sink for AndSink {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
                         wz.move_to_path(fixed);
-                        wz.set_val(());
+                        wz.set_val(1u64);
                         changed |= true;
                     }
 
@@ -795,7 +804,7 @@ impl Sink for AndSink {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             }
@@ -822,7 +831,7 @@ impl Sink for AndSink {
                     unsafe { buffer.set_len(oz.loc) }
                     trace!(target: "sink", "and ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                     wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true
                 }
                 prz.ascend_byte();
@@ -891,7 +900,7 @@ impl Sink for SumSink {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
                         wz.move_to_path(fixed);
-                        wz.set_val(());
+                        wz.set_val(1u64);
                         changed |= true;
                     }
 
@@ -904,7 +913,7 @@ impl Sink for SumSink {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             }
@@ -931,7 +940,7 @@ impl Sink for SumSink {
                     unsafe { buffer.set_len(oz.loc) }
                     trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                     wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true
                 }
                 prz.ascend_byte();
@@ -1033,7 +1042,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
                         wz.move_to_path(fixed);
-                        wz.set_val(());
+                        wz.set_val(1u64);
                         changed |= true;
                     }
 
@@ -1046,7 +1055,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             }
@@ -1073,7 +1082,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                     unsafe { buffer.set_len(oz.loc) }
                     trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                     wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
+                    wz.set_val(1u64);
                     changed |= true
                 }
                 prz.ascend_byte();
@@ -1152,7 +1161,7 @@ impl Sink for PureSink {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
                 wz.move_to_path(ignored);
-                wz.set_val(());
+                wz.set_val(1u64);
                 changed |= true;
                 prz.ascend_byte();
             }
@@ -1180,7 +1189,7 @@ impl Sink for PureSink {
                         unsafe { buffer.set_len(oz.loc) }
                         trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
                         wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                        wz.set_val(());
+                        wz.set_val(1u64);
                         changed |= true;
                         self.scope.return_alloc(res);
                     }
@@ -1225,6 +1234,49 @@ impl Sink for Z3Sink {
 }
 
 
+pub struct WsOpSink {
+    e: Expr,
+    engine: String,
+    op_type: String,
+}
+
+impl Sink for WsOpSink {
+    fn new(e: Expr) -> Self {
+        destruct!(e, ("ws" {engine: &str} {op_type: &str} _a1 _a2), {
+            return WsOpSink { e, engine: engine.to_string(), op_type: op_type.to_string() }
+        }, _err => panic!("Invalid ws sink syntax. Expected (ws \"engine\" \"type\" arg1 arg2)"));
+    }
+
+    fn request(&self) -> impl Iterator<Item = WriteResourceRequest> {
+        std::iter::once(WriteResourceRequest::WAS_MGR)
+    }
+
+    fn sink<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
+        let WriteResource::WAS_MGR(sweep) = it.next().unwrap() else { unreachable!() };
+
+        // (ws "engine" "type" arg1 arg2)
+        // [Arity][SymSize][ws][SymSize][engine][SymSize][type][arg1][arg2]
+        let mut offset = 1; // Arity
+        offset += 1 + b"ws".len();
+        offset += 1 + self.engine.len();
+        offset += 1 + self.op_type.len();
+
+        let arg1 = &path[offset..];
+        let arg1_len = unsafe { Expr { ptr: arg1.as_ptr().cast_mut() }.span().as_ref().unwrap().len() };
+        let arg2 = &path[offset + arg1_len..];
+
+        if let Some(op) = weighted_atom_sweep::build_operation(&self.op_type, arg1, arg2) {
+            if let Some(process) = sweep.get_process_mut(&self.engine) {
+                process.subscribe(op);
+            }
+        }
+    }
+
+    fn finalize<'w, 'a, 'k, It: Iterator<Item = WriteResource<'w, 'a, 'k>>>(&mut self, _it: It) -> bool where 'a : 'w, 'k : 'w {
+        true
+    }
+}
+
 pub enum ASink { AddSink(AddSink), RemoveSink(RemoveSink), HeadSink(HeadTailSink<true>), TailSink(HeadTailSink<false>), CountSink(CountSink), HashSink(HashSink), SumSink(SumSink), AndSink(AndSink), ACTSink(ACTSink),
     #[cfg(feature = "wasm")]
     WASMSink(WASMSink),
@@ -1235,6 +1287,7 @@ pub enum ASink { AddSink(AddSink), RemoveSink(RemoveSink), HeadSink(HeadTailSink
     AUSink(AUSink),
     USink(USink),
     CompatSink(CompatSink),
+    WsOpSink(WsOpSink),
     FSumSink(FloatReductionSink<Sum>),
     FMinSink(FloatReductionSink<Min>),
     FMaxSink(FloatReductionSink<Max>),
@@ -1257,6 +1310,9 @@ impl Sink for ASink {
             ASink::USink(USink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'A' && *e.ptr.offset(3) == b'U' } {
             ASink::AUSink(AUSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(5)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) &&
+            *e.ptr.offset(2) == b'w' && *e.ptr.offset(3) == b's' } {
+            ASink::WsOpSink(WsOpSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(4)) &&
             *e.ptr.offset(2) == b'h' && *e.ptr.offset(3) == b'e' && *e.ptr.offset(4) == b'a' && *e.ptr.offset(5) == b'd' } {
             ASink::HeadSink(HeadTailSink::new(e))
@@ -1334,6 +1390,7 @@ impl Sink for ASink {
                 #[cfg(feature = "z3")]
                 ASink::Z3Sink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::CompatSink(s) => { for i in s.request().into_iter() { yield i } }
+                ASink::WsOpSink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::FSumSink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::FMinSink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::FMaxSink(s) => { for i in s.request().into_iter() { yield i } }
@@ -1361,6 +1418,7 @@ impl Sink for ASink {
             #[cfg(feature = "z3")]
             ASink::Z3Sink(s) => { s.sink(it, path) }
             ASink::CompatSink(s) => { s.sink(it, path) }
+            ASink::WsOpSink(s) => { s.sink(it, path) }
             ASink::FSumSink(s) => { s.sink(it, path) }
             ASink::FMinSink(s) => { s.sink(it, path) }
             ASink::FMaxSink(s) => { s.sink(it, path) }
@@ -1388,6 +1446,7 @@ impl Sink for ASink {
             #[cfg(feature = "z3")]
             ASink::Z3Sink(s) => { s.finalize(it) }
             ASink::CompatSink(s) => { s.finalize(it) }
+            ASink::WsOpSink(s) => { s.finalize(it) }
             ASink::FSumSink(s) => { s.finalize(it) }
             ASink::FMinSink(s) => { s.finalize(it) }
             ASink::FMaxSink(s) => { s.finalize(it) }

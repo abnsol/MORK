@@ -1,20 +1,23 @@
 use log::trace;
-use pathmap::arena_compact::{ACTMmapZipper};
+use pathmap::arena_compact::ACTMmapZipper;
 use pathmap::PathMap;
 use pathmap::zipper::*;
 use mork_expr::{byte_item, destruct, item_byte, serialize, Expr, Tag};
 use mork_expr::macros::SerializableExpr;
+use weighted_atom_sweep::WeightedAtomSweep;
 
 pub(crate) enum ResourceRequest {
     BTM(&'static [u8]),
     ACT(&'static str),
-    Z3(&'static str)
+    Z3(&'static str),
+    WAS_MGR,
 }
 
 pub(crate) enum Resource<'trie, 'path> {
-    BTM(ReadZipperUntracked<'trie, 'path, ()>),
-    ACT(ACTMmapZipper<'trie, ()>),
-    Z3(ReadZipperOwned<()>)
+    BTM(ReadZipperUntracked<'trie, 'path, u64>),
+    ACT(ACTMmapZipper<'trie, u64>),
+    Z3(ReadZipperOwned<u64>),
+    WAS_MGR(&'trie mut WeightedAtomSweep),
 }
 
 pub(crate) trait Source {
@@ -23,7 +26,7 @@ pub(crate) trait Source {
     // step 2: request access to resources before running
     fn request(&self) -> impl Iterator<Item=ResourceRequest>;
     // step 3: create the factor in the product/the (virtual) zipper for the source
-    fn source<'trie, 'path, It : Iterator<Item=Resource<'trie, 'path>>>(&self, it: It) -> AFactor<'trie, ()> where 'path : 'trie;
+    fn source<'trie, 'path, It : Iterator<Item=Resource<'trie, 'path>>>(&self, it: It) -> AFactor<'trie, u64> where 'path : 'trie;
 }
 
 struct CompatSource {
@@ -38,7 +41,7 @@ impl Source for CompatSource {
         std::iter::once(ResourceRequest::BTM([].as_slice()))
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         let Resource::BTM(rz) = it.next().unwrap() else { unreachable!() };
         AFactor::CompatSource(rz)
     }
@@ -56,7 +59,7 @@ impl Source for BTMSource {
         std::iter::once(ResourceRequest::BTM([].as_slice()))
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         // (I (BTM <pat1>) (ACT <filename> <pat2>)
         //    --factor1--  -----factor2---------
         // prefix: '[2] BTM'
@@ -82,7 +85,7 @@ impl Source for ACTSource {
         std::iter::once(ResourceRequest::ACT(self.act))
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         // prefix: '[3] ACT <filename>'
         static CONSTANT_PREFIX: [u8; 5] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(3)), b'A', b'C', b'T'];
         let Resource::ACT(rz) = it.next().unwrap() else { unreachable!() };
@@ -113,7 +116,7 @@ impl Source for Z3Source {
         std::iter::once(ResourceRequest::Z3(self.ins))
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         // prefix: '[3] z3 <instance name>'
         static CONSTANT_PREFIX: [u8; 4] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(2)), b'z', b'3'];
         let Resource::Z3(rz) = it.next().unwrap() else { unreachable!() };
@@ -134,7 +137,7 @@ struct CmpSource {
 }
 
 impl CmpSource {
-    fn policy(ctx: (usize, PathMap<()>), p: &[u8], c: usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<()>>) {
+    fn policy(ctx: (usize, PathMap<u64>), p: &[u8], c: usize) -> ((usize, PathMap<u64>), Option<ReadZipperOwned<u64>>) {
         let (cmp, map) = ctx;
         if c == 0 {
             if cmp == 0 {
@@ -143,7 +146,7 @@ impl CmpSource {
                 let e = Expr{ ptr: p.as_ptr().cast_mut() };
                 let mut qv = p.to_vec();
                 e.shift(e.newvars() as _, &mut mork_expr::ExprZipper::new(Expr{ ptr: qv.as_mut_ptr() }));
-                ((cmp, map), Some(PathMap::single(&qv[..], ()).into_read_zipper(&[])))
+                ((cmp, map), Some(PathMap::single(&qv[..], 1u64).into_read_zipper(&[])))
             } else if cmp == 1 {
                 let mut cloned = map.clone();
                 let present = cloned.remove(p).is_some();
@@ -178,13 +181,13 @@ impl Source for CmpSource {
         std::iter::once(ResourceRequest::BTM([].as_slice()))
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         static EQ_PREFIX: [u8; 4] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(2)), b'=', b'='];
         static NE_PREFIX: [u8; 4] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(2)), b'!', b'='];
         let Resource::BTM(rz) = it.next().unwrap() else { unreachable!() };
         let map = rz.try_make_map().unwrap();
         let rz = DependentProductZipperG::new_enroll(rz, (self.cmp, map),
-            CmpSource::policy as for<'a> fn((usize, PathMap<()>), &'a [u8], usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<()>>));
+            CmpSource::policy as for<'a> fn((usize, PathMap<u64>), &'a [u8], usize) -> ((usize, PathMap<u64>), Option<ReadZipperOwned<u64>>));
         let rz = PrefixZipper::new(
             if self.cmp == 0 { &EQ_PREFIX[..] }
             else if self.cmp == 1 { &NE_PREFIX[..] }
@@ -194,18 +197,52 @@ impl Source for CmpSource {
 }
 
 
+struct WsEngineSource {
+    e: Expr,
+    name: String,
+    strategy: String,
+}
+
+impl Source for WsEngineSource {
+    fn new(e: Expr) -> Self {
+        destruct!(e, ("ws" {name: &str} {strategy: &str}), {
+            return WsEngineSource {
+                e,
+                name: name.to_string(),
+                strategy: strategy.to_string(),
+            }
+        }, _err => panic!("Invalid ws source syntax. Expected (ws \"name\" \"strategy\")"));
+    }
+
+    fn request(&self) -> impl Iterator<Item=ResourceRequest> {
+        std::iter::once(ResourceRequest::WAS_MGR)
+    }
+
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
+        let Resource::WAS_MGR(sweep) = it.next().unwrap() else { unreachable!() };
+
+        // Register engine in the sweep field (the side effect).
+        sweep.add_engine(&self.name, &self.strategy);
+
+        // Return a UnitSource (the turnaround) so the product is unaffected.
+        AFactor::UnitSource(PathMap::single(&[], 1u64).into_read_zipper(&[]))
+    }
+}
+
 pub enum ASource { PosSource(BTMSource), ACTSource(ACTSource), CmpSource(CmpSource), CompatSource(CompatSource),
+    WsEngineSource(WsEngineSource),
     #[cfg(feature = "z3")]
     Z3Source(Z3Source)
 }
 
 #[derive(PolyZipper)]
-pub enum AFactor<'trie, V: Clone + Send + Sync + Unpin + 'static = ()> {
+pub enum AFactor<'trie, V: Clone + Send + Sync + Unpin + 'static = u64> {
     CompatSource(ReadZipperUntracked<'trie, 'trie, V>),
     PosSource(PrefixZipper<'trie, ReadZipperUntracked<'trie, 'trie, V>>),
     ACTSource(PrefixZipper<'trie, ACTMmapZipper<'trie, V>>),
     CmpSource(PrefixZipper<'trie, DependentProductZipperG<'trie, ReadZipperUntracked<'trie, 'trie, V>,
-        ReadZipperOwned<V>, V, (usize, PathMap<()>), for<'a> fn((usize, PathMap<()>), &'a [u8], usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<V>>)>>),
+        ReadZipperOwned<V>, V, (usize, PathMap<V>), for<'a> fn((usize, PathMap<V>), &'a [u8], usize) -> ((usize, PathMap<V>), Option<ReadZipperOwned<V>>)>>),
+    UnitSource(ReadZipperOwned<V>),
     #[cfg(feature = "z3")]
     Z3Source(PrefixZipper<'trie, ReadZipperOwned<V>>),
 }
@@ -222,6 +259,8 @@ impl Source for ASource {
             ASource::PosSource(BTMSource::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(3)) && *e.ptr.offset(2) == b'A' && *e.ptr.offset(3) == b'C' && *e.ptr.offset(4) == b'T' } {
             ASource::ACTSource(ACTSource::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'w' && *e.ptr.offset(3) == b's' } {
+            ASource::WsEngineSource(WsEngineSource::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'z' && *e.ptr.offset(3) == b'3' } {
             #[cfg(feature = "z3")]
             return ASource::Z3Source(Z3Source::new(e));
@@ -241,18 +280,20 @@ impl Source for ASource {
                 ASource::ACTSource(s) => { for i in s.request().into_iter() { yield i } }
                 ASource::CmpSource(s) => { for i in s.request().into_iter() { yield i } }
                 ASource::CompatSource(s) => { for i in s.request().into_iter() { yield i } }
+                ASource::WsEngineSource(s) => { for i in s.request().into_iter() { yield i } }
                 #[cfg(feature = "z3")]
                 ASource::Z3Source(s) => { for i in s.request().into_iter() { yield i } }
             }
         }
     }
 
-    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
+    fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, u64> where 'path : 'trie {
         match self {
             ASource::PosSource(s) => { s.source(it) }
             ASource::ACTSource(s) => { s.source(it) }
             ASource::CmpSource(s) => { s.source(it) }
             ASource::CompatSource(s) => { s.source(it) }
+            ASource::WsEngineSource(s) => { s.source(it) }
             #[cfg(feature = "z3")]
             ASource::Z3Source(s) => { s.source(it) }
         }

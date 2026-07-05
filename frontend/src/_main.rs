@@ -247,7 +247,7 @@ fn main() {
     loop {
         let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
         match parser.sexpr(&mut it, &mut ez) {
-            Ok(()) => {
+            Ok((_len, _weight)) => {
                 // btm.insert(&stack[..ez.loc], ());
                 // unsafe { println!("{}", std::str::from_utf8_unchecked(&stack[..])); }
                 // println!("{:?}", stack);

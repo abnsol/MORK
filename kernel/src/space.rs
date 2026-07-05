@@ -1,5 +1,6 @@
 use std::io::{BufRead, Read, Write};
 use std::{mem, process, ptr};
+use std::sync::Arc;
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::collections::hash_map::Entry;
@@ -36,10 +37,12 @@ pub static ACT_PATH: &'static str = "/dev/shm/";
 // pub static ACT_PATH: &'static str = "/mnt/data/";
 
 pub struct Space {
-    pub btm: PathMap<()>,
+    pub btm: PathMap<u64>,
     pub sm: SharedMappingHandle,
     pub mmaps: HashMap<OwnedSourceItem, ArenaCompactTree<memmap2::Mmap>>,
     pub z3s: HashMap<OwnedSourceItem, Box<Popen>>,
+    pub sweep: weighted_atom_sweep::WeightedAtomSweep,
+    pub controller: Option<weighted_atom_sweep::SweepController>,
     pub last_merkleize: Instant,
     pub timing: bool
 }
@@ -263,14 +266,14 @@ impl <'a> ParDataParser<'a> {
     }
 }
 
-pub struct SpaceTranscriber<'a, 'b, 'c> { count: usize, wz: &'c mut WriteZipperUntracked<'a, 'b, ()>, pdp: ParDataParser<'a> }
+pub struct SpaceTranscriber<'a, 'b, 'c> { count: usize, wz: &'c mut WriteZipperUntracked<'a, 'b, u64>, pdp: ParDataParser<'a> }
 impl <'a, 'b, 'c> SpaceTranscriber<'a, 'b, 'c> {
     #[inline(always)] fn write<S : AsRef<[u8]>>(&mut self, s: S) {
         let token = self.pdp.tokenizer(s.as_ref());
         let mut path = vec![item_byte(Tag::SymbolSize(token.len() as u8))];
         path.extend(token);
         self.wz.descend_to(&path[..]);
-        self.wz.set_val(());
+        self.wz.set_val(1u64);
         self.wz.ascend(path.len());
     }
 }
@@ -444,14 +447,77 @@ macro_rules! sexpr {
 
 impl Space {
     pub fn new() -> Self {
-        Self { btm: PathMap::new(), sm: SharedMapping::new(), mmaps: HashMap::new(), z3s: HashMap::new(), last_merkleize: Instant::now(), timing: false }
+        Self { btm: PathMap::new(), sm: SharedMapping::new(), mmaps: HashMap::new(), z3s: HashMap::new(),
+            sweep: weighted_atom_sweep::WeightedAtomSweep::new(weighted_atom_sweep::WeightedAtomSweepSettings::default()),
+            controller: None,
+            last_merkleize: Instant::now(), timing: false }
+    }
+
+    /// Consume the configured `WeightedAtomSweep`, spawn its background
+    /// traversal and operations threads, and store the returned
+    /// `SweepController` on this `Space`.
+    ///
+    /// After this call:
+    /// - `self.sweep` is replaced with a fresh empty sweep, ready for
+    ///   configuration of a future sweep if needed.
+    /// - `self.controller` holds the running controller. Call
+    ///   `controller.shutdown()` (or let `Space` drop) to stop threads cleanly.
+    ///
+    /// Panics if no engines were added to `self.sweep` before calling this
+    /// (the sweep will do nothing, which is likely a bug).
+    pub fn start_sweep(&mut self) {
+        assert!(self.controller.is_none(), "sweep is already running");
+
+        let btm_trie = std::mem::take(&mut self.btm);
+        let head = Arc::new(btm_trie.into_zipper_head([]));
+
+        let mut sweep = std::mem::replace(
+            &mut self.sweep,
+            weighted_atom_sweep::WeightedAtomSweep::new(
+                weighted_atom_sweep::WeightedAtomSweepSettings::default()
+            ),
+        );
+        sweep.map.inner = head;
+        self.controller = Some(sweep.spawn());
+    }   
+
+    /// Stops the sweep completely and reclaims the trie.
+    pub fn stop_sweep(&mut self) {
+        if let Some(ctrl) = self.controller.take() {
+            if ctrl.is_paused() {
+                let _ = ctrl.shutdown();
+            } else {
+                let btm = ctrl.pause();
+                self.btm = btm;
+                let _ = ctrl.shutdown();
+            }
+        }
+    }
+
+    /// Pauses the running sweep and leases the trie back to the foreground btm.
+    pub fn pause_sweep(&mut self) {
+        if let Some(ref ctrl) = self.controller {
+            if !ctrl.is_paused() {
+                self.btm = ctrl.pause();
+            }
+        }
+    }
+
+    /// Resumes the paused sweep by returning the btm trie to the background threads.
+    pub fn resume_sweep(&mut self) {
+        if let Some(ref ctrl) = self.controller {
+            if ctrl.is_paused() {
+                let btm_trie = std::mem::take(&mut self.btm);
+                ctrl.resume(btm_trie);
+            }
+        }
     }
 
     pub fn parse_sexpr(&mut self, r: &[u8], buf: *mut u8) -> Result<(Expr, usize), ParserError> {
         let mut it = Context::new(r);
         let mut parser = ParDataParser::new(&self.sm);
         let mut ez = ExprZipper::new(Expr{ ptr: buf });
-        parser.sexpr(&mut it, &mut ez).map(|_| (Expr{ ptr: buf }, ez.loc))
+        parser.sexpr(&mut it, &mut ez).map(|(len, _)| (Expr{ ptr: buf }, len))
     }
 
     /// Remy :I want to really discourage the use of this method, it needs to be exposed if we want to use the debugging macros `expr` and `sexpr` without giving acces directly to the field
@@ -493,7 +559,7 @@ impl Space {
                     ez.reset();
                     ez.write_arity(a);
                     wz.descend_to(&stack[..total]);
-                    wz.set_value(());
+                    wz.set_value(1u64);
                     wz.reset();
                     i += 1;
                 }
@@ -544,7 +610,7 @@ impl Space {
             }
             let new_data = &buf[..oz.loc];
             wz.descend_to(&new_data[constant_template_prefix.len()..]);
-            wz.set_value(());
+            wz.set_value(1u64);
             wz.reset();
             i += 1;
         }
@@ -696,7 +762,7 @@ impl Space {
                 ez.loc += internal.len() + 1;
             }
             // println!("{}", serialize(ez.span()));
-            unsafe { self.btm.insert(ez.span(), ()); }
+            unsafe { self.btm.insert(ez.span(), 1u64); }
             count += 1;
             if count % 1000000 == 0 {
                 println!("{count} triples");
@@ -750,7 +816,7 @@ impl Space {
                         wz.descend_to_byte(item_byte(Tag::SymbolSize(internal_v.len() as _)));
                         wz.descend_to(internal_v);
 
-                        wz.set_value(());
+                        wz.set_value(1u64);
 
                         wz.ascend(internal_v.len() + 1);
                     }
@@ -759,7 +825,7 @@ impl Space {
                     wz.descend_to_byte(item_byte(Tag::SymbolSize(internal_v.len() as _)));
                     wz.descend_to(internal_v);
 
-                    wz.set_value(());
+                    wz.set_value(1u64);
 
                     wz.ascend(internal_v.len() + 1);
                 }
@@ -816,7 +882,7 @@ impl Space {
                 wz.descend_to_byte(item_byte(Tag::SymbolSize(internal_v.len() as _)));
                 wz.descend_to(internal_v);
 
-                wz.set_value(());
+                wz.set_value(1u64);
 
                 wz.ascend(internal_v.len() + 1);
 
@@ -843,9 +909,9 @@ impl Space {
         loop {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => {
-                    let data = &stack[..ez.loc];
-                    if add { self.btm.insert(data, ()); }
+                Ok((len, weight)) => {
+                    let data = &stack[..len];
+                    if add { self.btm.insert(data, weight); }
                     else { self.btm.remove(data); }
                 }
                 Err(ParserError::InputFinished) => { break }
@@ -872,8 +938,8 @@ impl Space {
         loop {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => {
-                    let data = &stack[..ez.loc];
+                Ok((len, weight)) => {
+                    let data = &stack[..len];
                     let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_ptr().cast_mut() });
                     match (Expr{ ptr: data.as_ptr().cast_mut() }.transformData(pattern, template, &mut oz)) {
                         Ok(()) => {}
@@ -881,7 +947,7 @@ impl Space {
                     }
                     let new_data = &buffer[..oz.loc];
                     wz.move_to_path(&new_data[constant_template_prefix.len()..]);
-                    if add { wz.set_val(()); }
+                    if add { wz.set_val(weight); }
                     else { wz.remove_val(true); }
                     wz.reset();
                 }
@@ -994,7 +1060,7 @@ impl Space {
         let tree = pathmap::arena_compact::ArenaCompactTree::open_mmap(path)?;
         let mut rz = tree.read_zipper();
         while rz.to_next_val() {
-            self.btm.insert(rz.path(), ());
+            self.btm.insert(rz.path(), 1u64);
         }
         Ok(())
     }
@@ -1006,10 +1072,10 @@ impl Space {
 
     pub fn restore_paths<OutDirPath : AsRef<std::path::Path>>(&mut self, path: OutDirPath) -> Result<pathmap::paths_serialization::DeserializationStats, std::io::Error> {
         let mut file = File::open(path).unwrap();
-        pathmap::paths_serialization::deserialize_paths(self.btm.write_zipper(), &mut file, ())
+        pathmap::paths_serialization::deserialize_paths(self.btm.write_zipper(), &mut file, 1u64)
     }
 
-    pub fn query_multi<F : FnMut(Result<&[u32], BTreeMap<(u8, u8), ExprEnv>>, Expr) -> bool>(btm: &PathMap<()>, pat_expr: Expr, mut effect: F) -> usize {
+    pub fn query_multi<F : FnMut(Result<&[u32], BTreeMap<(u8, u8), ExprEnv>>, Expr) -> bool>(btm: &PathMap<u64>, pat_expr: Expr, mut effect: F) -> usize {
         let pat_newvars = pat_expr.newvars();
         trace!(target: "query_multi", "pattern (newvars={}) {:?}", pat_newvars, serialize(unsafe { pat_expr.span().as_ref().unwrap() }));
         let n_factors = pat_expr.arity().unwrap() as usize;
@@ -1030,9 +1096,10 @@ impl Space {
     }
 
     #[inline]
-    unsafe fn read_handler<'trie, 'path>(btm: *const PathMap<()>,
+    unsafe fn read_handler<'trie, 'path>(btm: *const PathMap<u64>,
                     mmaps: *mut HashMap<OwnedSourceItem, ArenaCompactTree<memmap2::Mmap>>,
                     z3s: *mut HashMap<OwnedSourceItem, Box<Popen>>,
+                    sweep: *mut weighted_atom_sweep::WeightedAtomSweep,
                     request: ResourceRequest) -> Resource<'trie, 'path> {
         match request {
             ResourceRequest::BTM(prefix) => {
@@ -1044,7 +1111,7 @@ impl Space {
                     ArenaCompactTree::open_mmap(format!("{ACT_PATH}{name}.act")).unwrap()
                 });
                 trace!(target: "query_multi_i", "taking RZ of {}", name);
-                Resource::ACT(act.read_zipper())
+                Resource::ACT(act.read_zipper_u64())
             }
             ResourceRequest::Z3(instance) => {
                 trace!(target: "query_multi_i", "getting z3 instance");
@@ -1077,13 +1144,20 @@ impl Space {
                     Resource::Z3(PathMap::new().into_read_zipper(&[]))
                 }
             }
+            ResourceRequest::WAS_MGR => {
+                // Exclusive, single-threaded access to the manager during config.
+                // Each ws-engine source pulls this, calls add_engine, and the &mut
+                // dies before the next source runs, so no aliasing occurs.
+                Resource::WAS_MGR(sweep.as_mut().unwrap())
+            }
         }
     }
 
     #[inline]
-    unsafe fn write_handler<'w, 'a, 'k>(zh_wzs: (*mut ZipperHead<'w, 'a, ()>, *mut Vec<WriteZipperTracked<'a, 'k, ()>>),
+    unsafe fn write_handler<'w, 'a, 'k>(zh_wzs: (*mut ZipperHead<'w, 'a, u64>, *mut Vec<WriteZipperTracked<'a, 'k, u64>>),
                 mmaps: *mut HashMap<OwnedSourceItem, ArenaCompactTree<memmap2::Mmap>>,
                 z3s: *mut HashMap<OwnedSourceItem, Box<Popen>>,
+                sweep: *mut weighted_atom_sweep::WeightedAtomSweep,
                 request: &WriteResourceRequest) -> WriteResource<'w, 'a, 'k> where 'w : 'a {
         match *request {
             WriteResourceRequest::BTM(p) => {
@@ -1109,13 +1183,20 @@ impl Space {
                 }).as_mut();
                 WriteResource::Z3(instance)
             }
+            WriteResourceRequest::WAS_MGR => {
+                // Multiple ws-op requests in one transform dedup to a single acquired
+                // resource via prefix_subsumption_resources (WAS_MGR == WAS_MGR is
+                // Equal in pjoin/partial_cmp), so this &mut is never aliased.
+                WriteResource::WAS_MGR(sweep.as_mut().unwrap())
+            }
         }
     }
 
     pub fn query_multi_i<F : FnMut(Result<&[u32], BTreeMap<(u8, u8), ExprEnv>>, Expr) -> bool>(no_source: bool,
             mmaps: &mut HashMap<OwnedSourceItem, ArenaCompactTree<memmap2::Mmap>>,
             z3s: &mut HashMap<OwnedSourceItem, Box<Popen>>,
-            btm: &PathMap<()>, pat_expr: Expr, mut effect: F) -> usize {
+            sweep: &mut weighted_atom_sweep::WeightedAtomSweep,
+            btm: &PathMap<u64>, pat_expr: Expr, mut effect: F) -> usize {
         use crate::sources::{ASource, Resource, ResourceRequest, Source};
 
         let pat_newvars = pat_expr.newvars();
@@ -1134,7 +1215,7 @@ impl Space {
         let mut factors: Vec<_> = Vec::with_capacity(n_factors);
         for e in pat_args[1..].iter() {
             let mut src = if no_source { ASource::compat(e.subsexpr()) } else { ASource::new(e.subsexpr()) };
-            factors.push(src.source(src.request().map(|request| unsafe { Self::read_handler(btm, mmaps, z3s, request) })));
+            factors.push(src.source(src.request().map(|request| unsafe { Self::read_handler(btm, mmaps, z3s, sweep, request) })));
             srcs.push(src);
         }
 
@@ -1341,7 +1422,7 @@ impl Space {
         let mut placements = subsumption.clone();
         let mut read_copy = self.btm.clone();
         let mut zh = self.btm.zipper_head();
-        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, ());
+        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, 1u64);
         let mut template_wzs: Vec<_> = Vec::with_capacity(64);
         template_prefixes.iter().enumerate().for_each(|(i, x)| {
             if subsumption[i] == i {
@@ -1392,7 +1473,7 @@ impl Space {
 
                         trace!(target: "transform", "U {i} out {:?}", Expr{ ptr: buffer.as_mut_ptr() });
                         wz.move_to_path(&buffer[wz.root_prefix_path().len()..]);
-                        any_new |= wz.set_val(()).is_none();
+                        any_new |= wz.set_val(1u64).is_none();
                     }
                     true
                 }
@@ -1416,7 +1497,7 @@ impl Space {
         let mut placements = subsumption.clone();
         let mut read_copy = self.btm.clone();
         let mut zh = self.btm.zipper_head();
-        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, ());
+        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, 1u64);
         let mut template_wzs: Vec<_> = Vec::with_capacity(64);
         template_prefixes.iter().enumerate().for_each(|(i, x)| {
             if subsumption[i] == i {
@@ -1438,7 +1519,7 @@ impl Space {
         let mut astack = Vec::with_capacity(64);
 
         let mut any_new = false;
-        let touched = Self::query_multi_i(false, &mut self.mmaps, &mut self.z3s, &read_copy, pat_expr, |refs_bindings, _loc| 'query : {
+        let touched = Self::query_multi_i(false, &mut self.mmaps, &mut self.z3s, &mut self.sweep, &read_copy, pat_expr, |refs_bindings, _loc| 'query : {
             // trace!(target: "transform", "data {}", serialize(unsafe { loc.span().as_ref().unwrap()}));
             unsafe { writes += template_prefixes.len(); }
             match refs_bindings {
@@ -1466,7 +1547,7 @@ impl Space {
 
                         trace!(target: "transform", "U {i} out {:?}", Expr{ ptr: buffer.as_mut_ptr() });
                         wz.move_to_path(&buffer[wz.root_prefix_path().len()..]);
-                        any_new |= wz.set_val(()).is_none();
+                        any_new |= wz.set_val(1u64).is_none();
                     }
                     true
                 }
@@ -1494,17 +1575,18 @@ impl Space {
         let mut placements = subsumption.clone();
         let mut read_copy = self.btm.clone();
         let mut zh = self.btm.zipper_head();
-        let zh_ptr = ((&zh) as *const ZipperHead<()>).cast_mut();
-        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, ());
+        let zh_ptr = ((&zh) as *const ZipperHead<u64>).cast_mut();
+        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, 1u64);
         let mut template_resources: Vec<_> = Vec::with_capacity(64);
         let mut outstanding_wzs = Vec::with_capacity(64);
-        let outstanding_wzs_ptr = ((&outstanding_wzs) as *const Vec<WriteZipperTracked<()>>).cast_mut();
+        let outstanding_wzs_ptr = ((&outstanding_wzs) as *const Vec<WriteZipperTracked<u64>>).cast_mut();
         let acts_ptr = ((&self.mmaps) as *const HashMap<OwnedSourceItem, _>).cast_mut();
         let z3s_ptr = ((&self.z3s) as *const HashMap<OwnedSourceItem, Box<Popen>>).cast_mut();
+        let sweep_ptr = ((&self.sweep) as *const weighted_atom_sweep::WeightedAtomSweep).cast_mut();
         template_prefixes.iter().enumerate().for_each(|(i, request)| {
             if subsumption[i] == i {
                 placements[i] = template_resources.len();
-                template_resources.push(unsafe { Self::write_handler((zh_ptr, outstanding_wzs_ptr), acts_ptr, z3s_ptr, request) });
+                template_resources.push(unsafe { Self::write_handler((zh_ptr, outstanding_wzs_ptr), acts_ptr, z3s_ptr, sweep_ptr, request) });
             }
         });
         for i in 0..subsumption.len() {
@@ -1580,17 +1662,18 @@ impl Space {
         let mut placements = subsumption.clone();
         let mut read_copy = self.btm.clone();
         let mut zh = self.btm.zipper_head();
-        let zh_ptr = ((&zh) as *const ZipperHead<()>).cast_mut();
-        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, ());
+        let zh_ptr = ((&zh) as *const ZipperHead<u64>).cast_mut();
+        read_copy.insert(unsafe { add.span().as_ref().unwrap() }, 1u64);
         let mut template_resources: Vec<_> = Vec::with_capacity(64);
         let mut outstanding_wzs = Vec::with_capacity(64);
-        let outstanding_wzs_ptr = ((&outstanding_wzs) as *const Vec<WriteZipperTracked<()>>).cast_mut();
+        let outstanding_wzs_ptr = ((&outstanding_wzs) as *const Vec<WriteZipperTracked<u64>>).cast_mut();
         let acts_ptr = ((&self.mmaps) as *const HashMap<OwnedSourceItem, _>).cast_mut();
         let z3s_ptr = ((&self.z3s) as *const HashMap<OwnedSourceItem, Box<Popen>>).cast_mut();
+        let sweep_ptr = ((&self.sweep) as *const weighted_atom_sweep::WeightedAtomSweep).cast_mut();
         template_prefixes.iter().enumerate().for_each(|(i, request)| {
             if subsumption[i] == i {
                 placements[i] = template_resources.len();
-                template_resources.push(unsafe { Self::write_handler((zh_ptr, outstanding_wzs_ptr), acts_ptr, z3s_ptr, request) });
+                template_resources.push(unsafe { Self::write_handler((zh_ptr, outstanding_wzs_ptr), acts_ptr, z3s_ptr, sweep_ptr, request) });
             }
         });
         for i in 0..subsumption.len() {
@@ -1607,7 +1690,7 @@ impl Space {
         let mut astack = Vec::with_capacity(64);
 
         let mut any_new = false;
-        let touched = Self::query_multi_i(no_source, &mut self.mmaps, &mut self.z3s, &read_copy, pat_expr, |refs_bindings, loc| 'query : {
+        let touched = Self::query_multi_i(no_source, &mut self.mmaps, &mut self.z3s, &mut self.sweep, &read_copy, pat_expr, |refs_bindings, loc| 'query : {
             trace!(target: "transform", "data {}", serialize(unsafe { loc.span().as_ref().unwrap()}));
             unsafe { writes += template_prefixes.len(); }
             match refs_bindings {
@@ -1712,7 +1795,7 @@ impl Space {
                     let done_string = done.to_string();
                     let done_str = done_string.as_str();
                     let buf = mork_expr::construct!("timing" xe done_str start_str).unwrap();
-                    self.btm.insert(&buf[..], ());
+                    self.btm.insert(&buf[..], 1u64);
                     trace!(target: "interpret", "interpret took {} ns", start_str);
                 }
                 done < steps
@@ -1779,6 +1862,15 @@ impl Space {
 
 impl Drop for Space {
     fn drop(&mut self) {
+        // Signal all background sweep threads to stop and wait for them to
+        // finish their current loop iteration before memory is freed.
+        // This prevents UB from threads holding active write zippers into
+        // a WeightedMap whose Arc ref-count is about to hit zero.
+        if let Some(controller) = self.controller.take() {
+            if let Err(e) = controller.shutdown() {
+                log::warn!("sweep thread panicked during shutdown: {:?}", e);
+            }
+        }
         for (_, z3) in self.z3s.iter_mut() {
             // z3.terminate();
             drop(z3.stdin.take())

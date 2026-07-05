@@ -42,7 +42,7 @@ fn make_map(slice: &[u8]) -> PathMap<()> {
         unsafe {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => { btm.insert(&stack[..ez.loc], ()); }
+                Ok((_len, _weight)) => { btm.insert(&stack[..ez.loc], ()); }
                 Err(ParserError::InputFinished) => { break }
                 Err(other) => { panic!("{:?}", other) }
             }
@@ -135,7 +135,7 @@ fn make_map(slice: &[u8]) -> PathMap<()> {
         unsafe {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => { btm.insert(&stack[..ez.loc], ()); }
+                Ok((_len, _weight)) => { btm.insert(&stack[..ez.loc], ()); }
                 Err(ParserError::InputFinished) => { break }
                 Err(other) => { panic!("{:?}", other) }
             }
@@ -213,7 +213,7 @@ fn make_map(slice: &[u8]) -> PathMap<()> {
         unsafe {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => { btm.insert(&stack[..ez.loc], ()); }
+                Ok((_len, _weight)) => { btm.insert(&stack[..ez.loc], ()); }
                 Err(ParserError::InputFinished) => { break }
                 Err(other) => { panic!("{:?}", other) }
             }
@@ -327,7 +327,7 @@ fn make_map<'a>(handle: &'a SharedMappingHandle, slice: &[u8]) -> PathMap<()> {
     loop {
         let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
         match parser.sexpr(&mut it, &mut ez) {
-            Ok(()) => { btm.insert(&stack[..ez.loc], ()); }
+            Ok((_len, _weight)) => { btm.insert(&stack[..ez.loc], ()); }
             Err(ParserError::InputFinished) => { break }
             Err(other) => { panic!("{:?}", other) }
         }
@@ -442,7 +442,7 @@ fn make_map<'a>(handle: &'a naive_map::SharedMappingHandle, slice: &[u8]) -> Pat
         unsafe {
             let mut ez = ExprZipper::new(Expr{ptr: stack.as_mut_ptr()});
             match parser.sexpr(&mut it, &mut ez) {
-                Ok(()) => { btm.insert(&stack[..ez.loc], ()); }
+                Ok((_len, _weight)) => { btm.insert(&stack[..ez.loc], ()); }
                 Err(ParserError::InputFinished) => { break }
                 Err(other) => { panic!("{:?}", other) }
             }

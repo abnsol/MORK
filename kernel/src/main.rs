@@ -3231,7 +3231,7 @@ fn sink_wasm_add() {
             e.extend_from_slice(is.as_bytes());
             e.push(item_byte(Tag::SymbolSize(4)));
             e.extend_from_slice(((options.len() as i32)*i + (k as i32)).to_be_bytes().as_slice());
-            s.btm.insert(&e[..], ());
+            s.btm.insert(&e[..], 1u64);
         }
     }
     s.add_all_sexpr(&args[..]).unwrap();
@@ -6008,6 +6008,15 @@ fn main() {
             let t0 = Instant::now();
             let mut performed = s.metta_calculus(steps);
             println!("executing {performed} steps took {} ms (unifications {}, writes {}, transitions {})", t0.elapsed().as_millis(), unsafe { unifications }, unsafe { writes }, unsafe { transitions });
+
+            if s.sweep.process_count() > 0 {
+                let sweep_start = Instant::now();
+                println!("starting sweep with {} process(es)", s.sweep.process_count());
+                s.start_sweep();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                s.stop_sweep();
+                println!("sweep completed in {} ms", sweep_start.elapsed().as_millis());
+            }
             if instrumentation > 0 { println!("dumping {} expressions", s.btm.val_count()) }
             if output_path.is_none() {
                 let mut v = vec![];
