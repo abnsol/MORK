@@ -93,6 +93,11 @@ impl EvalScope {
         // take current expr item, and push a new frame to evaluate it.
         match self.expr.read() {
             SourceItem::Tag(Tag::Arity(arity)) => {
+                if arity == 0 {
+                    let top_frame = self.stack.last_mut().unwrap();
+                    top_frame.sink.write(SourceItem::Tag(Tag::Arity(0)))?;
+                    return Ok(());
+                }
                 let SourceItem::Symbol(fn_name) = self.expr.read() else { return Err(EvalError::from("expected function symbol on the left")) };
                 let func = self.fns.get(fn_name).ok_or_else(|| {
                     trace!(target: "pure", "{:?} not in function registry", std::str::from_utf8(fn_name));
@@ -105,6 +110,7 @@ impl EvalScope {
                     while let CoroutineState::Yielded(i) = std::pin::pin!(&mut src).resume(()) {
                         top_frame.sink.write(i)?;
                     }
+                    self.expr.position += e.span().len();
                 } else {
                     let mut frame = StackFrame {
                         // yes this is just get_alloc but Rust is stupid
