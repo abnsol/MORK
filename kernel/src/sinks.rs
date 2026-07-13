@@ -31,6 +31,7 @@ use eval_ffi::{ExprSink, ExprSource};
 use mork_expr::macros::SerializableExpr;
 use crate::{expr, pure};
 use crate::space::ACT_PATH;
+use mm2_stdlib;
 
 #[derive(Eq, PartialEq, Debug)]
 pub(crate) enum WriteResourceRequest {
@@ -1058,6 +1059,7 @@ impl Sink for PureSink {
     fn new(e: Expr) -> Self {
         let mut scope = EvalScope::new();
         pure::register(&mut scope);
+        mm2_stdlib::register(&mut scope);
         PureSink { e, unique: PathMap::new(), scope }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
